@@ -115,6 +115,12 @@ pub fn parse_upload_reply(buf: &[u8], key: u32) -> UploadReply {
 pub struct Status {
     pub raw: [u8; 16],
     pub model: u8,
+    /// raw[6] == 0 (1 = paused). Observed live, docs/re/live-notes.md.
+    pub playing: bool,
+    /// raw[5] != 0 (0 = single loop). Observed live.
+    pub list_loop: bool,
+    /// raw[4]: 0 high, 1 medium (2+ low per vendor code, not observed). Observed live.
+    pub brightness: u8,
 }
 
 /// `data` = CtlMsg.data of an 'i' message: (len,name)* then 16 status bytes.
@@ -134,7 +140,7 @@ pub fn parse_list(data: &[u8]) -> (Vec<String>, Status) {
         names.push(String::from_utf8_lossy(&data[i + 1..i + 1 + n]).into_owned());
         i += 1 + n;
     }
-    (names, Status { raw, model: raw[1] })
+    (names, Status { raw, model: raw[1], playing: raw[6] == 0, list_loop: raw[5] != 0, brightness: raw[4] })
 }
 
 /// Spec §8.1 device model table.
@@ -275,6 +281,16 @@ mod tests {
         let (names, st) = parse_list(&m.data);
         assert_eq!(names, ["B-LOGO","BAILALIN","CINTHIA","JOAO"]); assert_eq!(st.model, 12);
     }
+    // Raw blocks recorded live 2026-12-02 (docs/re/live-notes.md); only the 16 status bytes matter.
+    fn st(raw: [u8; 16]) -> Status { parse_list(&raw).1 }
+    const BASE: [u8; 16] = [1, 12, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    #[test] fn status_playing_list_loop_high() {
+        let s = st(BASE);
+        assert!(s.playing && s.list_loop && s.brightness == 0);
+    }
+    #[test] fn status_paused() { let mut r = BASE; r[6] = 1; assert!(!st(r).playing); }
+    #[test] fn status_single_loop() { let mut r = BASE; r[5] = 0; assert!(!st(r).list_loop); }
+    #[test] fn status_brightness_medium() { let mut r = BASE; r[4] = 1; assert_eq!(st(r).brightness, 1); }
     #[test] fn list_short_no_panic() {
         let (n, st) = parse_list(b"\x05ab");
         assert!(n.is_empty()); assert_eq!(st.raw, [0u8; 16]);
