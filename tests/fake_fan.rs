@@ -57,7 +57,8 @@ fn handle(mut s: TcpStream, st: Arc<Mutex<State>>) {
     let mut first = [0u8; 8];
     if s.read_exact(&mut first).is_err() { return; }
     if &first == b"B2DDDDED" {
-        upload(s, st);
+        upload(&mut s, st);
+        s.shutdown(Shutdown::Both).ok(); // clone in conns keeps the fd alive otherwise
         return;
     }
     // control: rest of hello, then list, then record frames
@@ -73,11 +74,11 @@ fn handle(mut s: TcpStream, st: Arc<Mutex<State>>) {
     }
 }
 
-fn upload(mut s: TcpStream, st: Arc<Mutex<State>>) {
+fn upload(s: &mut TcpStream, st: Arc<Mutex<State>>) {
     let mut rest = [0u8; 12];
     if s.read_exact(&mut rest).is_err() || &rest != b"C0EEBDF9E5B7" { return; }
     let mut hdr = Vec::new();
-    if !read_until(&mut s, &mut hdr, CTL_TAIL) { return; }
+    if !read_until(s, &mut hdr, CTL_TAIL) { return; }
     let name = String::from_utf8_lossy(&hdr[11..hdr.len() - 12]).into_owned();
     let mode = st.lock().unwrap().mode;
     let mut reply = b"B2DDDDED\x00ke\x00\x00\x00\x00\x00C0EEBDF9E5B7".to_vec();
@@ -94,7 +95,7 @@ fn upload(mut s: TcpStream, st: Arc<Mutex<State>>) {
     match mode {
         UploadMode::Ok => {
             let mut data = Vec::new();
-            if read_until(&mut s, &mut data, UP_START) {
+            if read_until(s, &mut data, UP_START) {
                 data.truncate(data.len() - UP_START.len());
                 st.lock().unwrap().uploads.push((name, data));
             }
@@ -241,4 +242,23 @@ fn fake_upload_ok_records_file() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(fan.uploaded_files(), vec![("T.BIN".to_string(), b"hello".to_vec())]);
+}
+
+#[test]
+fn fake_close_midstream_really_closes() {
+    let fan = FakeFan::start(&[], 12);
+    fan.upload_reply(UploadMode::CloseMidstream);
+    let mut s = TcpStream::connect(fan.addr()).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(UP_START).unwrap();
+    s.write_all(&encode_upload_header(b"X.BIN")).unwrap();
+    let mut r = [0u8; 28];
+    s.read_exact(&mut r).unwrap();
+    let chunk = vec![0u8; 1 << 20];
+    let t = Instant::now();
+    let mut failed = false;
+    while t.elapsed() < Duration::from_secs(5) {
+        if s.write_all(&chunk).is_err() { failed = true; break; }
+    }
+    assert!(failed, "write never errored: fake did not close");
 }
