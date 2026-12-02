@@ -2,7 +2,7 @@ use holofan::device::{upload_file, Device, DeviceEvent, UploadError};
 use holofan::proto::{encode_ctl, encode_upload_header, upload_key, Command, UploadReply};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -161,6 +161,7 @@ impl FakeFan {
         for c in self.st.lock().unwrap().conns.drain(..) { c.shutdown(Shutdown::Both).ok(); }
     }
     pub fn upload_reply(&self, m: UploadMode) { self.st.lock().unwrap().mode = m; }
+    pub fn connection_count(&self) -> usize { self.st.lock().unwrap().conns.len() }
     pub fn uploaded_files(&self) -> Vec<(String, Vec<u8>)> { self.st.lock().unwrap().uploads.clone() }
 }
 
@@ -291,7 +292,8 @@ fn device_back_to_back_commands_recorded_separately() {
 }
 
 fn up(fan: &FakeFan, data: &[u8]) -> Result<(), UploadError> {
-    let p = std::env::temp_dir().join(format!("holofan_up_{}_{}.bin", std::process::id(), data.len()));
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let p = std::env::temp_dir().join(format!("holofan_up_{}_{}.bin", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&p, data).unwrap();
     let r = upload_file(fan.addr(), "TEST.BIN", &p, &|_, _| {}, &AtomicBool::new(false));
     std::fs::remove_file(&p).ok();
@@ -359,4 +361,16 @@ fn upload_connect_fail_and_cancel() {
     let yes = AtomicBool::new(true);
     assert!(matches!(upload_file(fan.addr(), "T", &p, &|_, _| {}, &yes), Err(UploadError::Cancelled)));
     std::fs::remove_file(&p).ok();
+}
+
+#[test]
+fn upload_missing_file_is_file_error() {
+    let fan = FakeFan::start(&[], 12);
+    let p = std::env::temp_dir().join("holofan_definitely_missing.bin");
+    std::fs::remove_file(&p).ok();
+    let r = upload_file(fan.addr(), "T", &p, &|_, _| {}, &AtomicBool::new(false));
+    assert!(matches!(r, Err(UploadError::File)));
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(fan.connection_count(), 0);
+    assert!(fan.uploaded_files().is_empty());
 }

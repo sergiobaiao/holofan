@@ -138,12 +138,13 @@ impl Drop for Device {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UploadError { Connect, Reply(UploadReply), Network, Cancelled }
+pub enum UploadError { Connect, Reply(UploadReply), Network, Cancelled, File }
 
 impl fmt::Display for UploadError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
             UploadError::Connect => "Failed to connect to the device network!",
+            UploadError::File => "Failed to open the file!",
             UploadError::Reply(UploadReply::SdError) => "SD card error!",
             UploadError::Reply(UploadReply::Busy) => "Other device is uploading, please try again later!",
             UploadError::Reply(UploadReply::Refused) => "All rights reserved!",
@@ -159,13 +160,13 @@ impl std::error::Error for UploadError {}
 /// Upload `path` as `name` on a fresh connection. `cancel` is honoured only before data starts.
 pub fn upload_file(addr: SocketAddr, name: &str, path: &Path, progress: &dyn Fn(u64, u64), cancel: &AtomicBool) -> Result<(), UploadError> {
     if cancel.load(Ordering::Relaxed) { return Err(UploadError::Cancelled); }
+    let mut f = File::open(path).map_err(|_| UploadError::File)?;
+    let total = f.metadata().map_err(|_| UploadError::File)?.len();
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|_| UploadError::Connect)?;
     let net = |_| UploadError::Network;
     s.set_nodelay(true).map_err(net)?;
     s.set_read_timeout(Some(Duration::from_secs(5))).map_err(net)?;
     s.set_write_timeout(Some(Duration::from_secs(10))).map_err(net)?;
-    let mut f = File::open(path).map_err(net)?;
-    let total = f.metadata().map_err(net)?.len();
     let header = encode_upload_header(name.as_bytes());
     s.write_all(UP_START).map_err(net)?;
     s.write_all(&header).map_err(net)?;
