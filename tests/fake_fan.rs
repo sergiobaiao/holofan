@@ -519,3 +519,29 @@ fn queue_cancel() {
     assert!(fan.uploaded_files().is_empty());
     assert!(!job_dir(9006).exists());
 }
+
+#[test]
+fn settings_commands_reach_fan() {
+    use holofan::ui::settings::{settings_command, SettingsAction::*};
+    let fan = FakeFan::start(&["A"], 12);
+    let (tx, rx) = mpsc::channel();
+    let d = Device::start(fan.addr(), tx);
+    wait_for(&rx, 2, |e| matches!(e, DeviceEvent::List { .. }));
+    let all = [BrightDown, BrightUp, RotateCcw, RotateCw, Power, ClearCache, FormatDisk];
+    for a in all {
+        d.send(settings_command(a)).unwrap();
+    }
+    let end = Instant::now() + Duration::from_secs(2);
+    while fan.received_commands().len() < all.len() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let want: Vec<Vec<u8>> = [b"l", b"m", b"q", b"p", b"a", b"k", b"j"].iter().map(|b| b.to_vec()).collect();
+    assert_eq!(fan.received_commands(), want);
+    // Wi-Fi: 's', ssid len, ssid, password
+    d.send(Command::Wifi { ssid: "MyFan123".into(), password: "12345678".into() }).unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    while fan.received_commands().len() < all.len() + 1 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fan.received_commands().last().unwrap(), b"s\x08MyFan12312345678");
+}

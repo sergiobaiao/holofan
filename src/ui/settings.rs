@@ -1,0 +1,164 @@
+//! Settings pane (spec §7.1): Picture + Device groups. Clock group is Task 10.
+use crate::device::Device;
+use crate::proto::Command;
+use eframe::egui::{self, Color32};
+use std::time::{Duration, Instant};
+
+const NOTE_FOR: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsAction { BrightDown, BrightUp, RotateCcw, RotateCw, Power, ClearCache, FormatDisk }
+
+pub fn settings_command(a: SettingsAction) -> Command {
+    match a {
+        SettingsAction::BrightDown => Command::BrightDown,
+        SettingsAction::BrightUp => Command::BrightUp,
+        SettingsAction::RotateCcw => Command::RotateCcw,
+        SettingsAction::RotateCw => Command::RotateCw,
+        SettingsAction::Power => Command::Power,
+        SettingsAction::ClearCache => Command::ClearCache,
+        SettingsAction::FormatDisk => Command::FormatDisk,
+    }
+}
+
+/// Vendor dialog rule: both fields 8-16 characters. ASCII only (the fan takes raw bytes, length is one byte).
+pub fn validate_wifi(ssid: &str, password: &str) -> Result<(), String> {
+    if ![ssid, password].iter().all(|s| s.is_ascii()) {
+        return Err("ASCII characters only".into());
+    }
+    if [ssid, password].iter().all(|s| (8..=16).contains(&s.len())) { Ok(()) } else { Err("8-16 characters".into()) }
+}
+
+enum Confirm { Action(SettingsAction), Wifi(String, String) }
+
+#[derive(Default)]
+pub struct Pane {
+    ssid: String,
+    password: String,
+    confirm: Option<Confirm>,
+    note: Option<(String, Instant)>,
+}
+
+impl Pane {
+    /// Fan asked for Wi-Fi settings: prefill its current password, leave SSID to the user.
+    pub fn wifi_request(&mut self, current_password: String) {
+        self.password = current_password;
+    }
+
+    fn send(&mut self, device: &Device, c: Command) {
+        let msg = device.send(c).map_or_else(|e| e, |()| "Sent".into());
+        self.note = Some((msg, Instant::now()));
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, device: &Device, link_ok: bool) {
+        use SettingsAction::*;
+        ui.heading("Settings");
+        ui.add_enabled_ui(link_ok, |ui| {
+            ui.label("Picture");
+            ui.horizontal(|ui| {
+                for (t, a) in [("Brightness \u{2212}", BrightDown), ("Brightness +", BrightUp)] {
+                    if ui.button(t).clicked() {
+                        self.send(device, settings_command(a));
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                for (t, a) in [("Rotate \u{21BA}", RotateCcw), ("Rotate \u{21BB}", RotateCw), ("Display On/Off", Power)] {
+                    if ui.button(t).clicked() {
+                        self.send(device, settings_command(a));
+                    }
+                }
+            });
+            ui.separator();
+            ui.label("Device");
+            ui.horizontal(|ui| {
+                ui.label("Wi-Fi name");
+                ui.add(egui::TextEdit::singleline(&mut self.ssid).char_limit(16).desired_width(120.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Password");
+                ui.add(egui::TextEdit::singleline(&mut self.password).char_limit(16).desired_width(120.0));
+            });
+            if ui.button("Apply Wi-Fi").clicked() {
+                match validate_wifi(&self.ssid, &self.password) {
+                    Ok(()) => self.confirm = Some(Confirm::Wifi(self.ssid.clone(), self.password.clone())),
+                    Err(e) => self.note = Some((e, Instant::now())),
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Clear Cache").clicked() {
+                    self.confirm = Some(Confirm::Action(ClearCache));
+                }
+                if ui.button(egui::RichText::new("Format Disk").color(Color32::LIGHT_RED)).clicked() {
+                    self.confirm = Some(Confirm::Action(FormatDisk));
+                }
+            });
+        });
+        if self.note.as_ref().is_some_and(|(_, t)| t.elapsed() > NOTE_FOR) {
+            self.note = None;
+        }
+        if let Some((m, _)) = &self.note {
+            ui.label(m);
+        }
+    }
+
+    /// Confirm modal; the command is sent only from its confirm button.
+    pub fn dialog(&mut self, ctx: &egui::Context, device: &Device, link_ok: bool) {
+        let Some(c) = &self.confirm else { return };
+        let (title, text, label, red) = match c {
+            Confirm::Action(SettingsAction::FormatDisk) => ("Format Disk", "Format Disk erases every video on the fan. This cannot be undone.".to_string(), "Format Disk", true),
+            Confirm::Action(_) => ("Clear Cache", "Clear Cache on the fan?".to_string(), "Clear Cache", false),
+            Confirm::Wifi(s, _) => ("Change Wi-Fi", format!("Change the fan's Wi-Fi to '{s}'? You will need to reconnect this PC to the new network."), "Change Wi-Fi", false),
+        };
+        let (mut close, mut go) = (false, false);
+        egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(text);
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if ui.memory(|m| m.focused().is_none()) {
+                    cancel.request_focus(); // Cancel is the default
+                }
+                close = cancel.clicked();
+                let t = if red { egui::RichText::new(label).color(Color32::LIGHT_RED) } else { egui::RichText::new(label) };
+                go = ui.add_enabled(link_ok, egui::Button::new(t)).clicked();
+            });
+        });
+        if go {
+            match self.confirm.take() {
+                Some(Confirm::Action(a)) => self.send(device, settings_command(a)),
+                Some(Confirm::Wifi(ssid, password)) => self.send(device, Command::Wifi { ssid, password }),
+                None => {}
+            }
+        } else if close {
+            self.confirm = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_validation() {
+        assert_eq!(validate_wifi("ab", "12345678"), Err("8-16 characters".to_string()));
+        assert_eq!(validate_wifi("MyFan123", "12345678"), Ok(()));
+        assert_eq!(validate_wifi("MyFan123", ""), Err("8-16 characters".to_string()));
+        assert_eq!(validate_wifi("MyFan123", &"x".repeat(17)), Err("8-16 characters".to_string()));
+        assert!(validate_wifi("MyFan123", &"x".repeat(16)).is_ok());
+        assert!(validate_wifi("MyFan12\u{e9}", "12345678").is_err());
+    }
+
+    #[test]
+    fn actions_map_to_commands() {
+        use SettingsAction::*;
+        let m = |a| settings_command(a);
+        assert_eq!(m(BrightDown), Command::BrightDown);
+        assert_eq!(m(BrightUp), Command::BrightUp);
+        assert_eq!(m(RotateCcw), Command::RotateCcw);
+        assert_eq!(m(RotateCw), Command::RotateCw);
+        assert_eq!(m(Power), Command::Power);
+        assert_eq!(m(ClearCache), Command::ClearCache);
+        assert_eq!(m(FormatDisk), Command::FormatDisk);
+    }
+}

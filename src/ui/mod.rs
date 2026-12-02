@@ -1,5 +1,6 @@
-//! Main window. Spec §7.1. Settings pane is Task 9 (the gear opens an empty panel).
+//! Main window. Spec §7.1. Settings pane lives in settings.rs.
 pub mod circle;
+pub mod settings;
 
 use crate::device::{Device, DeviceEvent};
 use crate::encode::{frame_at, probe, Circle, VideoInfo};
@@ -68,6 +69,7 @@ pub struct App {
     rows: Vec<Row>,
     next_id: u64,
     confirm_delete: Option<(usize, String)>,
+    pane: settings::Pane,
 }
 
 impl App {
@@ -105,6 +107,7 @@ impl App {
             rows: Vec::new(),
             next_id,
             confirm_delete: None,
+            pane: settings::Pane::default(),
         }
     }
 
@@ -137,7 +140,10 @@ impl App {
                     }
                     self.status = Some(status);
                 }
-                DeviceEvent::WifiRequest { .. } => {} // Task 9
+                DeviceEvent::WifiRequest { current_password } => {
+                    self.pane.wifi_request(current_password);
+                    self.show_settings = true;
+                }
             }
         }
         while let Ok((id, st)) = self.job_rx.try_recv() {
@@ -544,14 +550,13 @@ impl eframe::App for App {
         egui::Panel::top("bar").show(ui, |ui| self.top_bar(ui));
         egui::Panel::left("fan").default_size(260.0).show(ui, |ui| self.fan_pane(ui));
         if self.show_settings {
-            egui::Panel::right("settings").default_size(240.0).show(ui, |ui| {
-                ui.heading("Settings");
-                ui.label("Coming in the next task.");
-            });
+            let ok = self.link_ok();
+            egui::Panel::right("settings").default_size(240.0).show(ui, |ui| self.pane.show(ui, &self.device, ok));
         }
         egui::Panel::bottom("controls").show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
         self.delete_dialog(&ctx);
+        self.pane.dialog(&ctx, &self.device, self.link_ok());
     }
 }
 
