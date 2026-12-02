@@ -53,20 +53,30 @@ fn run(c: &mut Command) -> Result<std::process::Output, String> {
     c.stdin(Stdio::null()).output().map_err(|e| format!("Cannot run ffmpeg: {e}"))
 }
 
-/// Parse `ffmpeg -i src` stderr.
+/// Parse `ffmpeg -i src`. Reports the DISPLAY size (ffmpeg autorotates, so a +-90 displaymatrix swaps w/h).
 pub fn probe(src: &Path) -> Result<VideoInfo, String> {
     let out = run(ffmpeg().arg("-hide_banner").arg("-i").arg(src))?;
-    let err = String::from_utf8_lossy(&out.stderr);
-    let stream = |kind: &str| err.lines().find(|l| l.contains("Stream #") && l.contains(kind));
+    parse_probe(&String::from_utf8_lossy(&out.stderr))
+}
+
+fn parse_probe(err: &str) -> Result<VideoInfo, String> {
+    let stream = |kind: &str| err.lines().find(|l| l.contains("Stream #") && l.contains(kind) && !l.contains("attached pic"));
     let video = stream("Video:").ok_or("Not a video file")?;
     let parts: Vec<&str> = video.split(", ").collect();
-    let (width, height) = parts
+    let (mut width, mut height) = parts
         .iter()
         .find_map(|p| {
             let (w, h) = p.split_whitespace().next()?.split_once('x')?;
             Some((w.parse().ok()?, h.parse().ok()?)).filter(|&(w, h): &(u32, u32)| w > 0 && h > 0)
         })
         .ok_or("Not a video file")?;
+    let rot = err
+        .split_once("rotation of ")
+        .and_then(|(_, r)| r.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    if (rot.abs().round() as i64) % 180 == 90 {
+        std::mem::swap(&mut width, &mut height);
+    }
     let rate = |unit: &str| parts.iter().find_map(|p| p.trim().strip_suffix(unit)?.trim().parse::<f64>().ok());
     let fps = rate(" fps").or_else(|| rate(" tbr")).filter(|f| *f > 0.0).ok_or("Unknown frame rate")?;
     let duration_s = err
@@ -81,11 +91,10 @@ pub fn probe(src: &Path) -> Result<VideoInfo, String> {
 
 /// One bgr24 frame at `t` seconds (preview).
 pub fn frame_at(src: &Path, t: f64, info: &VideoInfo) -> Result<Vec<u8>, String> {
-    // -noautorotate: frames must keep the probed WxH (vendor's OpenCV 3.1 ignores rotation too).
     let out = run(ffmpeg()
-        .args(["-v", "error", "-noautorotate", "-ss", &format!("{t:.3}"), "-i"])
+        .args(["-v", "error", "-ss", &format!("{t:.3}"), "-i"])
         .arg(src)
-        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]))?;
+        .args(["-map", "0:v:0", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]))?;
     let n = (info.width * info.height * 3) as usize;
     if out.stdout.len() < n {
         return Err(format!("No frame at {t:.2} s"));
@@ -127,6 +136,14 @@ impl Decimator {
     }
 }
 
+fn part(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".part");
+    s.into()
+}
+
+/// Circle cx, cy, r are truncated to integers first (vendor parity). BIN is written to `<out_bin>.part`
+/// and renamed on success; a failure never touches a pre-existing `out_bin`.
 pub fn convert(
     src: &Path,
     circle: Circle,
@@ -136,18 +153,26 @@ pub fn convert(
     progress: &dyn Fn(f32),
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let r = convert_bin(src, circle, mode, out_bin, progress, cancel).and_then(|info| match out_mp3 {
+    let circle = Circle { cx: circle.cx.trunc(), cy: circle.cy.trunc(), r: circle.r.trunc() };
+    let tmp_bin = part(out_bin);
+    let r = convert_bin(src, circle, mode, &tmp_bin, progress, cancel).and_then(|info| match out_mp3 {
         // ponytail: silent video -> no mp3 (ffmpeg would fail with "no streams").
         Some(mp3) if info.has_audio => {
             let o = run(ffmpeg().args(["-v", "error", "-y", "-i"]).arg(src).args(["-vn", "-f", "mp3"]).arg(mp3))?;
-            o.status.success().then_some(()).ok_or_else(|| format!("MP3 failed: {}", String::from_utf8_lossy(&o.stderr).trim()))
+            if o.status.success() {
+                Ok(())
+            } else {
+                let _ = std::fs::remove_file(mp3);
+                Err(format!("MP3 failed: {}", String::from_utf8_lossy(&o.stderr).trim()))
+            }
         }
         _ => Ok(()),
     });
+    let r = r.and_then(|()| std::fs::rename(&tmp_bin, out_bin).map_err(|e| format!("{}: {e}", out_bin.display())));
     match r {
         Ok(()) => progress(1.0),
         Err(_) => {
-            let _ = std::fs::remove_file(out_bin);
+            let _ = std::fs::remove_file(&tmp_bin);
         }
     }
     r
@@ -166,9 +191,9 @@ fn convert_bin(
     let total = (info.duration_s * info.fps).max(1.0);
     let mut out = BufWriter::new(File::create(out_bin).map_err(|e| format!("{}: {e}", out_bin.display()))?);
     let mut child = ffmpeg()
-        .args(["-v", "error", "-noautorotate", "-i"])
+        .args(["-v", "error", "-i"])
         .arg(src)
-        .args(["-f", "rawvideo", "-pix_fmt", "bgr24", "-"])
+        .args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -364,5 +389,53 @@ mod tests {
         let r = convert(&fixture("sample.mp4"), c, ColourMode::Common, &bin, None, &|_| {}, &AtomicBool::new(true));
         assert_eq!(r, Err("Cancelled".into()));
         assert!(!bin.exists());
+    }
+
+    const ROT: &str = "Input #0, mov,mp4, from 'p.mp4':
+  Duration: 00:00:02.00, start: 0.000000, bitrate: 1000 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1920x1080, 900 kb/s, 30 fps, 30 tbr, 90k tbn (default)
+      Side data:
+        displaymatrix: rotation of -90.00 degrees
+";
+
+    #[test]
+    fn parse_probe_swaps_rotated() {
+        let i = parse_probe(ROT).unwrap();
+        assert_eq!((i.width, i.height), (1080, 1920));
+        let i = parse_probe(&ROT.replace("-90.00", "90.00")).unwrap();
+        assert_eq!((i.width, i.height), (1080, 1920));
+        let i = parse_probe(&ROT.replace("-90.00", "180.00")).unwrap();
+        assert_eq!((i.width, i.height), (1920, 1080));
+        let i = parse_probe(&ROT.replace("  Side data:
+        displaymatrix: rotation of -90.00 degrees
+", "")).unwrap();
+        assert_eq!((i.width, i.height), (1920, 1080));
+    }
+
+    #[test]
+    fn parse_probe_ignores_cover_art() {
+        let s = "  Duration: 00:00:02.00, start: 0
+  Stream #0:0: Audio: mp3, 44100 Hz, stereo
+  Stream #0:1: Video: mjpeg, yuvj420p, 500x500, 90k tbr (attached pic)
+";
+        assert_eq!(parse_probe(s), Err("Not a video file".to_string()));
+    }
+
+    #[test]
+    fn convert_failure_keeps_existing_and_leaves_no_part() {
+        need_ffmpeg();
+        let (bin, mp3) = (tmp("keep.BIN"), tmp("nodir").join("x.mp3"));
+        std::fs::write(&bin, b"old").unwrap();
+        let c = Circle { cx: 320.0, cy: 240.0, r: 240.0 };
+        let r = convert(&fixture("sample.mp4"), c, ColourMode::Common, &bin, None, &|_| {}, &AtomicBool::new(true));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old");
+        assert!(!part(&bin).exists());
+        // mp3 step fails (missing dir): error, old BIN untouched, no .part, no mp3
+        let r = convert(&fixture("sample.mp4"), c, ColourMode::Common, &bin, Some(&mp3), &|_| {}, &AtomicBool::new(false));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"old");
+        assert!(!part(&bin).exists() && !mp3.exists());
+        std::fs::remove_file(&bin).ok();
     }
 }
