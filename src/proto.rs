@@ -34,6 +34,164 @@ pub fn decode_ctl(buf: &[u8]) -> Option<CtlMsg> {
     })
 }
 
+const UP_HEAD: &[u8] = b"B2DDDDED";
+const UP_TAIL: &[u8] = b"C0EEBDF9E5B7";
+
+/// Upload header frame; payload = bare file name.
+pub fn encode_upload_header(name: &[u8]) -> Vec<u8> {
+    let n = name.len();
+    let mut out = UP_HEAD.to_vec();
+    out.push((n / 15) as u8);
+    out.push((n / 3 % 5) as u8 + b'j');
+    out.push((n % 15 % 3) as u8 + b'c');
+    out.extend_from_slice(name);
+    out.extend_from_slice(UP_TAIL);
+    out
+}
+
+/// Spec 8.2 key over the whole header frame.
+pub fn upload_key(frame: &[u8]) -> u32 {
+    let mut c = [0u8; 8];
+    for &b in frame {
+        for (k, ck) in c.iter_mut().enumerate() {
+            if b & (0x80 >> k) != 0 {
+                *ck = ck.wrapping_add(1);
+            }
+        }
+    }
+    let c: Vec<u32> = c.iter().map(|&v| v as u32).collect();
+    let sum = (c[1].wrapping_mul(13))
+        .wrapping_add((c[3] | 0x5A).wrapping_mul(31))
+        .wrapping_add(c[7])
+        .wrapping_add((c[5] | 0xC3).wrapping_mul(79))
+        .wrapping_add(c[0].wrapping_mul(11))
+        .wrapping_add(c[2].wrapping_mul(21))
+        .wrapping_add((c[4] | 0xA5).wrapping_mul(53))
+        .wrapping_add(c[6])
+        .wrapping_add(c[5])
+        .wrapping_add(c[4])
+        .wrapping_add(c[3])
+        .wrapping_add(0x8089A2);
+    sum | (c[7] * 256 + c[6]).wrapping_mul(0x8000)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadReply {
+    Ok,
+    SdError,
+    Busy,
+    Refused,
+    IllegalDevice,
+    Other(u8),
+}
+
+/// Spec 8.2 step 3. Malformed -> IllegalDevice.
+// ponytail: the 3 length chars are not checked (head/tail/size only).
+pub fn parse_upload_reply(buf: &[u8], key: u32) -> UploadReply {
+    if buf.len() < 28 || !buf.starts_with(UP_HEAD) || !buf.ends_with(UP_TAIL) {
+        return UploadReply::IllegalDevice;
+    }
+    let s = buf[11];
+    if s == 0 {
+        return match buf[12] {
+            0 => UploadReply::Ok,
+            1 => UploadReply::SdError,
+            2 => UploadReply::Busy,
+            4 => UploadReply::Refused,
+            o => UploadReply::Other(o),
+        };
+    }
+    let got = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    if s & 0x7F <= 0x3F && got == key {
+        UploadReply::Ok
+    } else {
+        UploadReply::IllegalDevice
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub raw: [u8; 16],
+    pub model: u8,
+}
+
+/// `data` = CtlMsg.data of an 'i' message: (len,name)* then 16 status bytes.
+pub fn parse_list(data: &[u8]) -> (Vec<String>, Status) {
+    let mut raw = [0u8; 16];
+    let split = data.len().saturating_sub(16);
+    if data.len() >= 16 {
+        raw.copy_from_slice(&data[split..]);
+    }
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < split {
+        let n = data[i] as usize;
+        if n > 127 || i + 1 + n > split {
+            break;
+        }
+        names.push(String::from_utf8_lossy(&data[i + 1..i + 1 + n]).into_owned());
+        i += 1 + n;
+    }
+    (names, Status { raw, model: raw[1] })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Prev,
+    PlayPause,
+    Next,
+    SingleLoop,
+    ListLoop,
+    BrightUp,
+    BrightDown,
+    RotateCw,
+    RotateCcw,
+    Power,
+    FormatDisk,
+    ClearCache,
+    PlaySeconds(u8),
+    VideoA(u8),
+    VideoB(u8),
+    ClockTime(u32),
+    ClockOn(bool),
+    NeedleWhite(bool),
+    Dial(u8),
+    Wifi { ssid: String, password: String },
+}
+
+impl Command {
+    pub fn payload(&self) -> Vec<u8> {
+        use Command::*;
+        match self {
+            Prev => b"d".to_vec(),
+            PlayPause => b"e".to_vec(),
+            Next => b"c".to_vec(),
+            SingleLoop => b"g".to_vec(),
+            ListLoop => b"h".to_vec(),
+            BrightUp => b"m".to_vec(),
+            BrightDown => b"l".to_vec(),
+            RotateCw => b"p".to_vec(),
+            RotateCcw => b"q".to_vec(),
+            Power => b"a".to_vec(),
+            FormatDisk => b"j".to_vec(),
+            ClearCache => b"k".to_vec(),
+            PlaySeconds(s) => vec![b'C', (*s).clamp(5, 30)],
+            VideoA(i) => vec![b'A', *i],
+            VideoB(i) => vec![b'B', *i],
+            ClockTime(t) => vec![b'b', *t as u8, (*t >> 8) as u8, (*t >> 16) as u8, 1],
+            ClockOn(on) => vec![b'b', *on as u8, 0, 0, 2],
+            NeedleWhite(w) => vec![b'b', *w as u8, 0, 0, 3],
+            Dial(d) => vec![b'b', *d, 0, 0, 4],
+            Wifi { ssid, password } => {
+                let mut v = vec![b's', ssid.len() as u8];
+                v.extend_from_slice(ssid.as_bytes());
+                v.extend_from_slice(password.as_bytes());
+                v
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +229,46 @@ mod tests {
         let mut f = encode_ctl(b"ie");
         f[14] += 1;
         assert!(decode_ctl(&f).is_none());
+    }
+
+    #[test]
+    fn decode_ctl_real_frame_payload() {
+        assert!(decode_ctl(REAL_LIST_FRAME).unwrap().data.starts_with(b"\x06B-LOGO"));
+    }
+
+    #[test]
+    fn decode_ctl_garbage_is_none() {
+        assert!(decode_ctl(b"").is_none());
+        assert!(decode_ctl(&[0u8; 27]).is_none());
+        assert!(decode_ctl(b"C0EEB7C9BAA3C0EEBDF9E5B7").is_none());
+    }
+
+    #[test] fn upload_header_test_bin() {
+        assert_eq!(encode_upload_header(b"TEST.BIN"), b"B2DDDDED\x00leTEST.BINC0EEBDF9E5B7".to_vec());
+    }
+    #[test] fn upload_key_test_bin() { assert_eq!(upload_key(&encode_upload_header(b"TEST.BIN")), 0x0685_FB22); }
+    #[test] fn reply_ok_plain()  { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x00\x00\x00\x00\x00C0EEBDF9E5B7", 0), UploadReply::Ok); }
+    #[test] fn reply_busy()      { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x00\x02\x00\x00\x00C0EEBDF9E5B7", 0), UploadReply::Busy); }
+    #[test] fn reply_sd_error()  { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x00\x01\x00\x00\x00C0EEBDF9E5B7", 0), UploadReply::SdError); }
+    #[test] fn reply_keyed_ok()  { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x01\x06\x85\xfb\x22C0EEBDF9E5B7", 0x0685_FB22), UploadReply::Ok); }
+    #[test] fn reply_keyed_bad() { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x01\x06\x85\xfb\x23C0EEBDF9E5B7", 0x0685_FB22), UploadReply::IllegalDevice); }
+    #[test] fn reply_garbage_no_panic() {
+        assert_eq!(parse_upload_reply(b"", 0), UploadReply::IllegalDevice);
+        assert_eq!(parse_upload_reply(b"B2DDDDED", 0), UploadReply::IllegalDevice);
+    }
+    #[test] fn list_real_frame() {
+        let m = decode_ctl(REAL_LIST_FRAME).unwrap();
+        let (names, st) = parse_list(&m.data);
+        assert_eq!(names, ["B-LOGO","BAILALIN","CINTHIA","JOAO"]); assert_eq!(st.model, 12);
+    }
+    #[test] fn list_short_no_panic() {
+        let (n, st) = parse_list(b"\x05ab");
+        assert!(n.is_empty()); assert_eq!(st.raw, [0u8; 16]);
+        let _ = parse_list(b"");
+    }
+    #[test] fn command_payloads() {
+        assert_eq!(Command::Next.payload(), b"c"); assert_eq!(Command::PlaySeconds(40).payload(), b"C\x1e");
+        assert_eq!(Command::ClockTime(3600+60+1).payload(), [0x62,0x4d,0x0e,0x00,1]);
+        assert_eq!(Command::Dial(3).payload(), [0x62,3,0,0,4]);
     }
 }
