@@ -34,9 +34,10 @@ pub fn wheel(c: Circle, notches: f32, w: u32, h: u32) -> Circle {
     resize(c, c.r * (1.0 + 0.05 * notches), w, h)
 }
 
-/// `tol` = ring grab half-width in source px.
+/// `tol` = ring grab half-width in source px (capped at r/2 so small circles stay movable).
 pub fn hit(c: Circle, p: (f32, f32), tol: f32) -> Hit {
     let d = (p.0 - c.cx).hypot(p.1 - c.cy);
+    let tol = tol.min(c.r * 0.5);
     if (d - c.r).abs() <= tol {
         Hit::Ring
     } else if d < c.r {
@@ -70,6 +71,12 @@ mod tests {
         assert_eq!(drag_ring(c, (960.0 + 350.0, 540.0), 1920, 1080).r, 350.0);
         assert_eq!(drag_ring(c, (960.0, 540.0 + 1.0), 1920, 1080).r, MIN_R);
         assert_eq!(drag_ring(c, (960.0 + 9999.0, 540.0), 1920, 1080).r, 1920.0);
+    }
+
+    #[test]
+    fn small_circle_still_movable() {
+        let c = Circle { cx: 100.0, cy: 100.0, r: 20.0 };
+        assert_eq!(hit(c, (105.0, 100.0), 12.0 / 0.36), Hit::Inside);
     }
 
     #[test]

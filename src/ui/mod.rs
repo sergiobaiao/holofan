@@ -67,7 +67,7 @@ pub struct App {
     name: String,
     rows: Vec<Row>,
     next_id: u64,
-    confirm_delete: Option<usize>,
+    confirm_delete: Option<(usize, String)>,
 }
 
 impl App {
@@ -258,6 +258,14 @@ fn state_text(s: &JobState) -> (String, Option<f32>) {
     }
 }
 
+/// Current index of `name`: `idx` if still there, else wherever it moved, else None.
+fn resolve_delete(names: &[String], idx: usize, name: &str) -> Option<usize> {
+    if names.get(idx).is_some_and(|n| n == name) {
+        return Some(idx);
+    }
+    names.iter().position(|n| n == name)
+}
+
 fn can_cancel(s: &JobState) -> bool {
     matches!(s, JobState::Queued | JobState::Converting(_) | JobState::Renamed(_)) || matches!(s, JobState::Uploading(p) if *p <= 0.0)
 }
@@ -316,7 +324,7 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             // ponytail: A/B meaning (play vs delete, index base) is confirmed live in Task 10.
                             if ui.button("\u{1F5D1}").on_hover_text("Delete").clicked() {
-                                self.confirm_delete = Some(i);
+                                self.confirm_delete = Some((i, n.clone()));
                             }
                             if ui.button("\u{25B6}").on_hover_text("Play").clicked() {
                                 self.send_cmd(Command::VideoB(i as u8));
@@ -385,7 +393,9 @@ impl App {
                 Some("Open a video first")
             } else if !self.link_ok() {
                 Some("Connect to the fan first")
-            } else if self.model().is_some_and(|m| m != SUPPORTED_MODEL) {
+            } else if self.model().is_none() {
+                Some("Waiting for the fan…")
+            } else if self.model() != Some(SUPPORTED_MODEL) {
                 Some("This fan model is not supported yet")
             } else {
                 None
@@ -459,7 +469,7 @@ impl App {
         let tol = RING_GRAB_PX / k;
         let mut c = v.circle;
         if resp.drag_started() {
-            v.drag = resp.interact_pointer_pos().map(|p| circle::hit(c, src(p), tol));
+            v.drag = ui.input(|i| i.pointer.press_origin()).map(|p| circle::hit(c, src(p), tol));
         }
         if resp.dragged() {
             match (v.drag, resp.interact_pointer_pos()) {
@@ -496,8 +506,13 @@ impl App {
     }
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
-        let Some(i) = self.confirm_delete else { return };
-        let name = self.names.get(i).cloned().unwrap_or_default();
+        let Some((i0, name)) = self.confirm_delete.clone() else { return };
+        // The list refreshes under us: follow the name, close if it is gone.
+        let Some(i) = resolve_delete(&self.names, i0, &name) else {
+            self.confirm_delete = None;
+            return;
+        };
+        let ok = self.link_ok();
         egui::Window::new("Delete video").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
             ui.label(format!("Delete {name} from the fan?"));
             ui.horizontal(|ui| {
@@ -508,7 +523,7 @@ impl App {
                 if cancel.clicked() {
                     self.confirm_delete = None;
                 }
-                if ui.button("Delete").clicked() {
+                if ui.add_enabled(ok, egui::Button::new("Delete")).clicked() {
                     self.send_cmd(Command::VideoA(i as u8));
                     self.confirm_delete = None;
                 }
@@ -537,5 +552,19 @@ impl eframe::App for App {
         egui::Panel::bottom("controls").show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
         self.delete_dialog(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_delete;
+
+    #[test]
+    fn resolve_delete_follows_name() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(resolve_delete(&n(&["A", "B", "C"]), 1, "B"), Some(1));
+        assert_eq!(resolve_delete(&n(&["B", "A", "C"]), 1, "B"), Some(0));
+        assert_eq!(resolve_delete(&n(&["A", "C"]), 1, "B"), None);
+        assert_eq!(resolve_delete(&n(&[]), 3, "B"), None);
     }
 }
