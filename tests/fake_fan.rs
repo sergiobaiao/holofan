@@ -1,4 +1,6 @@
 use holofan::device::{upload_file, Device, DeviceEvent, UploadError};
+use holofan::encode::{Circle, ColourMode};
+use holofan::jobs::{Job, JobState, Queue};
 use holofan::proto::{encode_ctl, encode_upload_header, upload_key, Command, UploadReply};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -23,6 +25,8 @@ struct State {
     uploads: Vec<(String, Vec<u8>)>,
     mode: UploadMode,
     conns: Vec<TcpStream>,
+    auto: bool,
+    ctl: Vec<TcpStream>,
 }
 
 pub struct FakeFan {
@@ -66,6 +70,7 @@ fn handle(mut s: TcpStream, st: Arc<Mutex<State>>) {
     if !read_until(&mut s, &mut buf, CTL_TAIL) || buf != HELLO { return; }
     let frame = list_frame(&st.lock().unwrap());
     s.write_all(&frame).ok();
+    if let Ok(c) = s.try_clone() { st.lock().unwrap().ctl.push(c); }
     buf.clear();
     let mut b = [0u8; 4096];
     loop {
@@ -105,7 +110,15 @@ fn upload(s: &mut TcpStream, st: Arc<Mutex<State>>) {
             let mut data = Vec::new();
             if read_until(s, &mut data, UP_START) {
                 data.truncate(data.len() - UP_START.len());
-                st.lock().unwrap().uploads.push((name, data));
+                let mut g = st.lock().unwrap();
+                if g.auto {
+                    if let Some(stem) = name.strip_suffix(".BIN") {
+                        g.list.push(stem.to_string());
+                        let frame = list_frame(&g);
+                        for c in g.ctl.iter_mut() { c.write_all(&frame).ok(); }
+                    }
+                }
+                g.uploads.push((name, data));
             }
         }
         UploadMode::CloseMidstream => {
@@ -136,6 +149,8 @@ impl FakeFan {
             uploads: vec![],
             mode: UploadMode::Ok,
             conns: vec![],
+            auto: false,
+            ctl: vec![],
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (st2, stop2) = (st.clone(), stop.clone());
@@ -160,6 +175,8 @@ impl FakeFan {
     pub fn drop_connections(&self) {
         for c in self.st.lock().unwrap().conns.drain(..) { c.shutdown(Shutdown::Both).ok(); }
     }
+    /// Uploaded `X.BIN` adds `X` to the list and pushes a fresh list frame to control clients.
+    pub fn auto_list(&self, on: bool) { self.st.lock().unwrap().auto = on; }
     pub fn upload_reply(&self, m: UploadMode) { self.st.lock().unwrap().mode = m; }
     pub fn connection_count(&self) -> usize { self.st.lock().unwrap().conns.len() }
     pub fn uploaded_files(&self) -> Vec<(String, Vec<u8>)> { self.st.lock().unwrap().uploads.clone() }
@@ -373,4 +390,122 @@ fn upload_missing_file_is_file_error() {
     thread::sleep(Duration::from_millis(200));
     assert_eq!(fan.connection_count(), 0);
     assert!(fan.uploaded_files().is_empty());
+}
+
+// ---- job queue ----
+
+fn sample() -> std::path::PathBuf {
+    if std::env::var_os("HOLOFAN_FFMPEG").is_none() {
+        std::env::set_var("HOLOFAN_FFMPEG", "D:/3d screen/Windows App V13.0/ffmpeg.exe");
+    }
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.mp4")
+}
+
+fn job(id: u64, name: &str) -> Job {
+    Job { id, src: sample(), name: name.into(), circle: Circle { cx: 320.0, cy: 240.0, r: 240.0 }, mode: ColourMode::Common }
+}
+
+/// Real Device -> shared list, as the UI does.
+fn queue_on(fan: &FakeFan, timeout: Duration) -> (Device, Arc<Mutex<Vec<String>>>, Queue, mpsc::Receiver<(u64, JobState)>) {
+    let (dtx, drx) = mpsc::channel();
+    let dev = Device::start(fan.addr(), dtx);
+    let list = Arc::new(Mutex::new(Vec::new()));
+    let l2 = list.clone();
+    thread::spawn(move || {
+        for e in drx {
+            if let DeviceEvent::List { names, .. } = e { *l2.lock().unwrap() = names; }
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    let q = Queue::start_with_timeout(fan.addr(), list.clone(), tx, timeout);
+    (dev, list, q, rx)
+}
+
+fn until_final(rx: &mpsc::Receiver<(u64, JobState)>, id: u64) -> Vec<JobState> {
+    let mut v = Vec::new();
+    loop {
+        let (i, s) = rx.recv_timeout(Duration::from_secs(60)).expect("queue stalled");
+        if i != id { continue; }
+        let fin = matches!(s, JobState::Done | JobState::Failed(_) | JobState::Cancelled);
+        v.push(s);
+        if fin { return v; }
+    }
+}
+
+fn job_dir(id: u64) -> std::path::PathBuf { std::env::temp_dir().join("holofan").join(id.to_string()) }
+
+fn wait_list(list: &Arc<Mutex<Vec<String>>>, n: usize) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while list.lock().unwrap().len() < n && Instant::now() < end { thread::sleep(Duration::from_millis(20)); }
+    assert!(list.lock().unwrap().len() >= n, "list never arrived");
+}
+
+#[test]
+fn queue_end_to_end_fake() {
+    let fan = FakeFan::start(&[], 12);
+    fan.auto_list(true);
+    let (_d, list, q, rx) = queue_on(&fan, Duration::from_secs(15));
+    q.push(job(9001, "sample"));
+    let st = until_final(&rx, 9001);
+    assert_eq!(st.first(), Some(&JobState::Queued));
+    assert_eq!(st.last(), Some(&JobState::Done), "{st:?}");
+    assert!(st.iter().any(|s| matches!(s, JobState::Converting(f) if *f > 0.0)));
+    assert!(st.contains(&JobState::Confirming));
+    assert!(!st.iter().any(|s| matches!(s, JobState::Renamed(_))));
+    let ups = fan.uploaded_files();
+    assert_eq!(ups.iter().map(|u| u.0.as_str()).collect::<Vec<_>>(), ["SAMPLE.BIN", "SAMPLE.mp3"]);
+    assert_eq!(ups[0].1.len(), 6_322_176);
+    assert!(!ups[1].1.is_empty());
+    assert!(list.lock().unwrap().contains(&"SAMPLE".to_string()));
+    let fr: Vec<f32> = st.iter().filter_map(|s| if let JobState::Uploading(f) = s { Some(*f) } else { None }).collect();
+    assert!(fr.windows(2).all(|w| w[0] <= w[1]) && *fr.last().unwrap() == 1.0, "{fr:?}");
+    assert!(!job_dir(9001).exists());
+}
+
+#[test]
+fn queue_not_confirmed_fails_then_continues() {
+    let fan = FakeFan::start(&[], 12); // auto_list off: name never appears
+    let (_d, _l, q, rx) = queue_on(&fan, Duration::from_secs(1));
+    q.push(job(9002, "a"));
+    q.push(job(9003, "b"));
+    for id in [9002, 9003] {
+        let st = until_final(&rx, id);
+        assert_eq!(st.last(), Some(&JobState::Failed("Upload not confirmed by the fan".into())), "{st:?}");
+        assert!(!job_dir(id).exists());
+    }
+}
+
+#[test]
+fn queue_upload_error_message() {
+    let fan = FakeFan::start(&[], 12);
+    fan.upload_reply(UploadMode::Busy);
+    let (_d, _l, q, rx) = queue_on(&fan, Duration::from_secs(1));
+    q.push(job(9004, "a"));
+    let st = until_final(&rx, 9004);
+    assert_eq!(st.last(), Some(&JobState::Failed("Other device is uploading, please try again later!".into())), "{st:?}");
+}
+
+#[test]
+fn queue_renames_on_collision() {
+    let fan = FakeFan::start(&["SAMPLE"], 12);
+    fan.auto_list(true);
+    let (_d, list, q, rx) = queue_on(&fan, Duration::from_secs(15));
+    wait_list(&list, 1);
+    q.push(job(9005, "sample"));
+    let st = until_final(&rx, 9005);
+    assert_eq!(st.last(), Some(&JobState::Done), "{st:?}");
+    assert!(st.contains(&JobState::Renamed("SAMPLE_2".into())));
+    assert_eq!(fan.uploaded_files()[0].0, "SAMPLE_2.BIN");
+}
+
+#[test]
+fn queue_cancel() {
+    let fan = FakeFan::start(&[], 12);
+    let (_d, _l, q, rx) = queue_on(&fan, Duration::from_secs(1));
+    q.push(job(9006, "c"));
+    q.cancel(9006);
+    let st = until_final(&rx, 9006);
+    assert_eq!(st.last(), Some(&JobState::Cancelled), "{st:?}");
+    assert!(fan.uploaded_files().is_empty());
+    assert!(!job_dir(9006).exists());
 }
