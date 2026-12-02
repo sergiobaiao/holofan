@@ -258,7 +258,11 @@ fn fake_close_midstream_really_closes() {
     let t = Instant::now();
     let mut failed = false;
     while t.elapsed() < Duration::from_secs(5) {
-        if s.write_all(&chunk).is_err() { failed = true; break; }
+        if let Err(e) = s.write_all(&chunk) {
+            // a write timeout means the peer is still open but not reading
+            failed = !matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock);
+            break;
+        }
     }
     assert!(failed, "write never errored: fake did not close");
 }
