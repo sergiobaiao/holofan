@@ -36,13 +36,28 @@ pub struct Pane {
     ssid: String,
     password: String,
     confirm: Option<Confirm>,
+    focus_cancel: bool,
+    show_pw: bool,
+    wifi_seen: bool,
     note: Option<(String, Instant)>,
 }
 
 impl Pane {
     /// Fan asked for Wi-Fi settings: prefill its current password, leave SSID to the user.
-    pub fn wifi_request(&mut self, current_password: String) {
-        self.password = current_password;
+    /// Only the first request acts (the fan may repeat it on every reconnect); returns true if the pane should open.
+    pub fn wifi_request(&mut self, current_password: String) -> bool {
+        if std::mem::replace(&mut self.wifi_seen, true) {
+            return false;
+        }
+        if self.password.is_empty() {
+            self.password = current_password;
+        }
+        true
+    }
+
+    fn ask(&mut self, c: Confirm) {
+        self.confirm = Some(c);
+        self.focus_cancel = true;
     }
 
     fn send(&mut self, device: &Device, c: Command) {
@@ -53,7 +68,7 @@ impl Pane {
     pub fn show(&mut self, ui: &mut egui::Ui, device: &Device, link_ok: bool) {
         use SettingsAction::*;
         ui.heading("Settings");
-        ui.add_enabled_ui(link_ok, |ui| {
+        ui.add_enabled_ui(link_ok && self.confirm.is_none(), |ui| {
             ui.label("Picture");
             ui.horizontal(|ui| {
                 for (t, a) in [("Brightness \u{2212}", BrightDown), ("Brightness +", BrightUp)] {
@@ -77,20 +92,21 @@ impl Pane {
             });
             ui.horizontal(|ui| {
                 ui.label("Password");
-                ui.add(egui::TextEdit::singleline(&mut self.password).char_limit(16).desired_width(120.0));
+                ui.add(egui::TextEdit::singleline(&mut self.password).password(!self.show_pw).char_limit(16).desired_width(100.0));
+                ui.checkbox(&mut self.show_pw, "show");
             });
             if ui.button("Apply Wi-Fi").clicked() {
                 match validate_wifi(&self.ssid, &self.password) {
-                    Ok(()) => self.confirm = Some(Confirm::Wifi(self.ssid.clone(), self.password.clone())),
+                    Ok(()) => self.ask(Confirm::Wifi(self.ssid.clone(), self.password.clone())),
                     Err(e) => self.note = Some((e, Instant::now())),
                 }
             }
             ui.horizontal(|ui| {
                 if ui.button("Clear Cache").clicked() {
-                    self.confirm = Some(Confirm::Action(ClearCache));
+                    self.ask(Confirm::Action(ClearCache));
                 }
                 if ui.button(egui::RichText::new("Format Disk").color(Color32::LIGHT_RED)).clicked() {
-                    self.confirm = Some(Confirm::Action(FormatDisk));
+                    self.ask(Confirm::Action(FormatDisk));
                 }
             });
         });
@@ -107,7 +123,8 @@ impl Pane {
         let Some(c) = &self.confirm else { return };
         let (title, text, label, red) = match c {
             Confirm::Action(SettingsAction::FormatDisk) => ("Format Disk", "Format Disk erases every video on the fan. This cannot be undone.".to_string(), "Format Disk", true),
-            Confirm::Action(_) => ("Clear Cache", "Clear Cache on the fan?".to_string(), "Clear Cache", false),
+            Confirm::Action(SettingsAction::ClearCache) => ("Clear Cache", "Clear Cache on the fan?".to_string(), "Clear Cache", false),
+            Confirm::Action(_) => unreachable!("only ClearCache/FormatDisk are confirmed"),
             Confirm::Wifi(s, _) => ("Change Wi-Fi", format!("Change the fan's Wi-Fi to '{s}'? You will need to reconnect this PC to the new network."), "Change Wi-Fi", false),
         };
         let (mut close, mut go) = (false, false);
@@ -115,10 +132,10 @@ impl Pane {
             ui.label(text);
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
-                if ui.memory(|m| m.focused().is_none()) {
+                if std::mem::take(&mut self.focus_cancel) {
                     cancel.request_focus(); // Cancel is the default
                 }
-                close = cancel.clicked();
+                close = cancel.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 let t = if red { egui::RichText::new(label).color(Color32::LIGHT_RED) } else { egui::RichText::new(label) };
                 go = ui.add_enabled(link_ok, egui::Button::new(t)).clicked();
             });
@@ -147,6 +164,16 @@ mod tests {
         assert_eq!(validate_wifi("MyFan123", &"x".repeat(17)), Err("8-16 characters".to_string()));
         assert!(validate_wifi("MyFan123", &"x".repeat(16)).is_ok());
         assert!(validate_wifi("MyFan12\u{e9}", "12345678").is_err());
+    }
+
+    #[test]
+    fn wifi_request_first_only() {
+        let mut p = Pane::default();
+        assert!(p.wifi_request("oldpass12".into()));
+        assert_eq!(p.password, "oldpass12");
+        p.password = "typed1234".into();
+        assert!(!p.wifi_request("oldpass12".into()));
+        assert_eq!(p.password, "typed1234");
     }
 
     #[test]

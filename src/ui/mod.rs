@@ -141,8 +141,9 @@ impl App {
                     self.status = Some(status);
                 }
                 DeviceEvent::WifiRequest { current_password } => {
-                    self.pane.wifi_request(current_password);
-                    self.show_settings = true;
+                    if self.pane.wifi_request(current_password) {
+                        self.show_settings = true;
+                    }
                 }
             }
         }
