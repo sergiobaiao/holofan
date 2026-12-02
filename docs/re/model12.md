@@ -22,6 +22,7 @@ Files in this dir: `FUN_00405dc0_decode_video.c` (decode loop), `FUN_00402b60_mo
 | `+0x3dd4` | 252 (0xfc) | output bytes per angular row |
 | `+0x3dd8` | 14 | 24-byte groups per input row (14×24 = 336 = 112×3) |
 | `+0x3ddc` | 41 (0x29) | base offset inside output row |
+| `+0x3de0` | 42 (0x2a) | bytes per bit-plane (252 / 6) [inf: = 42-byte chunk size of the §4c swizzle] |
 | `+0x3de4..+0x3dfc` | 42, 84, 126, 168, 210, 252, 294 | plane offsets for bits 6,5,4,3,2,1,0 (bit 7 → offset 0). Bits 1,0 (252/294) unused because `+0x3dc9 == 0` |
 | `+0x3e00` | 0x2A000 = 172032 | memcpy size = W×H×3 (polar RGB image) |
 | `+0x3e04` | **FRAME_SIZE = 0x1F800 = 129024** | bytes written per frame (= 512 × 252) |
@@ -58,7 +59,7 @@ Files in this dir: `FUN_00405dc0_decode_video.c` (decode loop), `FUN_00402b60_mo
    Video re-opened from frame 0 (second `VideoCapture`), `acc = this+0x3e1c = 0.0f`.
 6. Per decoded frame (0x4064d3 loop):
    - **Decimation** (0x40651a): `if (acc > 1.0f) { acc -= 1.0f; skip; } else { process; acc += ratio; }`
-     (float32). 30 fps → frames 0,2,4,7,9,12,14,… (2 of every 5 after the first 5) → 12 fps. fps ≤ 12 → every frame kept, never duplicated.
+     (float32). 30 fps → kept set {0} ∪ {n : n mod 5 ∈ {2,4}} (0,2,4,7,9,12,14,…) → 12 fps. fps ≤ 12 → every frame kept, never duplicated.
    - `cvLinearPolar(src_frame_BGR, dst, center=(float)cx_v,(float)cy_v, maxRadius=(double)r_v, flags=2)` (0x406614–0x406674).
      flags = 2 = `INTER_CUBIC`, **no** `CV_WARP_FILL_OUTLIERS` (8), no inverse map.
    - `cv::cvtColor(dst, dst, 4 /*COLOR_BGR2RGB*/)` in place (0x4066c5–0x4066db).
@@ -123,6 +124,14 @@ for c in 0, 42, 84, ..., 129024-42:    # every 42-byte plane chunk
 Per-frame state: `+0x3e08` ends every frame at 0 (512×252 = FRAME_SIZE, `+0x3e0c` = 0), so every frame has the
 identical layout [emu]. Byte order: there are no multi-byte values; everything is single bytes as above.
 Physical meaning [inf]: 252 bytes per angular step = 6 colour bit-planes × 42 bytes = 6 × 336 bits = 6 × (112 LEDs × RGB).
+
+### model12_emu.py usage
+`frame(polar_bytes, mem=None, cpu=None, pol=None) -> (out, n_instr, pol_after, mem, cpu, pol)`.
+`polar_bytes`: 172032 bytes in the §3 layout. `out`: one 129024-byte frame as written to the .BIN; `pol_after`:
+P after centre zeroing. Pass `mem, cpu, pol` back in to run consecutive frames on one vendor state. ~18 s/frame.
+Reads machine code from `D:d screen\Windows App V13.0\@Windows app(V13.0).exe` (constant `EXE`).
+The `this` constants (§1) are hard-coded in `model12_this()` from the decompile, not produced by emulating `FUN_00402b60`.
+`tests/fixtures/make_pack12.py` uses it to build the Rust packer's golden fixtures.
 
 ## 5. Audio-version / status flags
 
