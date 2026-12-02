@@ -86,9 +86,11 @@ pub enum UploadReply {
 }
 
 /// Spec 8.2 step 3. Malformed -> IllegalDevice.
-// ponytail: the 3 length chars are not checked (head/tail/size only).
 pub fn parse_upload_reply(buf: &[u8], key: u32) -> UploadReply {
-    if buf.len() < 28 || !buf.starts_with(UP_HEAD) || !buf.ends_with(UP_TAIL) {
+    if buf.len() != 28 || !buf.starts_with(UP_HEAD) || !buf.ends_with(UP_TAIL) {
+        return UploadReply::IllegalDevice;
+    }
+    if (buf[8] as u32 * 5 + buf[9] as u32) * 3 + buf[10] as u32 != 0x1A6 {
         return UploadReply::IllegalDevice;
     }
     let s = buf[11];
@@ -252,6 +254,7 @@ mod tests {
     #[test] fn reply_sd_error()  { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x00\x01\x00\x00\x00C0EEBDF9E5B7", 0), UploadReply::SdError); }
     #[test] fn reply_keyed_ok()  { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x01\x06\x85\xfb\x22C0EEBDF9E5B7", 0x0685_FB22), UploadReply::Ok); }
     #[test] fn reply_keyed_bad() { assert_eq!(parse_upload_reply(b"B2DDDDED\x00ke\x01\x06\x85\xfb\x23C0EEBDF9E5B7", 0x0685_FB22), UploadReply::IllegalDevice); }
+    #[test] fn reply_bad_len_chars() { assert_eq!(parse_upload_reply(b"B2DDDDED le    C0EEBDF9E5B7", 0), UploadReply::IllegalDevice); }
     #[test] fn reply_garbage_no_panic() {
         assert_eq!(parse_upload_reply(b"", 0), UploadReply::IllegalDevice);
         assert_eq!(parse_upload_reply(b"B2DDDDED", 0), UploadReply::IllegalDevice);
