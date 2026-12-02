@@ -28,9 +28,9 @@ Last updated: 2026-12-02. Plan: `docs/superpowers/plans/2026-12-02-holofan.md` (
 - Owner's fan has a clock face (`raw[7]` = 1 in all samples → `is_clock`, inferred).
 - During testing the owner deleted 3 of their own videos via the vendor app (intentional). No HoloFan command deleted anything.
 
-## In progress
+## Landed, not yet reviewed
 
-**Task 10 part B** (code only, no device writes): `Status.current`/`is_clock`, drop `playing`; mark playing row and disable its Play/Delete; names ≤ 8 chars incl. `_2` suffix and 8-char confirmation; Clock settings group. Check `git log` for whether it landed.
+**Task 10 part B** (commit 976bc6a, code only, no device writes): `Status.current` (raw[0]) / `is_clock` (raw[7]), `playing` removed; playing row marked "▶ Playing" with Play/Delete disabled; loop radio follows `status.list_loop`; names ≤ 8 chars (`ABCDEF_2`, `ABCDE_10`), case-insensitive confirmation; Clock settings group. Checked by `cargo test` only — GUI not run.
 
 ## Next
 
