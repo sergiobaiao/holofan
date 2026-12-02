@@ -129,7 +129,7 @@ Physical meaning [inf]: 252 bytes per angular step = 6 colour bit-planes × 42 b
 `frame(polar_bytes, mem=None, cpu=None, pol=None) -> (out, n_instr, pol_after, mem, cpu, pol)`.
 `polar_bytes`: 172032 bytes in the §3 layout. `out`: one 129024-byte frame as written to the .BIN; `pol_after`:
 P after centre zeroing. Pass `mem, cpu, pol` back in to run consecutive frames on one vendor state. ~18 s/frame.
-Reads machine code from `D:d screen\Windows App V13.0\@Windows app(V13.0).exe` (constant `EXE`).
+Reads machine code from `D:\3d screen\Windows App V13.0\@Windows app(V13.0).exe` (constant `EXE`).
 The `this` constants (§1) are hard-coded in `model12_this()` from the decompile, not produced by emulating `FUN_00402b60`.
 `tests/fixtures/make_pack12.py` uses it to build the Rust packer's golden fixtures.
 
