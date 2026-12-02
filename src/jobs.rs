@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_NAME: usize = 30;
+// The fan keeps FAT 8.3 names: 8 characters.
+const MAX_NAME: usize = 8;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Upper-case, fold Latin accents, other runs -> `_`, trim `_`, max 30 chars, never empty.
+/// Upper-case, fold Latin accents, other runs -> `_`, trim `_`, max 8 chars, never empty.
 pub fn sanitize_name(stem: &str) -> String {
     let mut s = String::new();
     for c in stem.to_uppercase().chars() {
@@ -37,7 +38,7 @@ pub fn sanitize_name(stem: &str) -> String {
     if s.is_empty() { "VIDEO".into() } else { s.into() }
 }
 
-/// `base` (case-insensitive collision), else `base_2`, `base_3`... (base shortened so the result stays <= 30 chars).
+/// `base` (case-insensitive collision), else `base_2`, `base_3`... (base shortened so the result stays <= 8 chars).
 pub fn unique_name(base: &str, taken: &[String]) -> String {
     // FAT SD card: names collide case-insensitively.
     if !taken.iter().any(|t| t.eq_ignore_ascii_case(base)) {
@@ -176,7 +177,7 @@ fn run_in(job: &Job, cancel: &AtomicBool, addr: SocketAddr, list: &Mutex<Vec<Str
     refresh();
     let mut next = Instant::now() + Duration::from_secs(2);
     loop {
-        if list.lock().unwrap().iter().any(|n| *n == name) {
+        if list.lock().unwrap().iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             return JobState::Done;
         }
         if Instant::now() >= end {
@@ -196,9 +197,9 @@ mod tests {
 
     #[test]
     fn sanitize_name_cases() {
-        assert_eq!(sanitize_name("Ação final 2024 (versão longa)"), "ACAO_FINAL_2024_VERSAO_LONGA");
-        assert_eq!(sanitize_name(&"x".repeat(40)), "X".repeat(30));
-        assert_eq!(sanitize_name(&format!("{} y", "a".repeat(29))), "A".repeat(29)); // cut leaves trailing _ -> trimmed
+        assert_eq!(sanitize_name("Ação final 2024 (versão longa)"), "ACAO_FIN");
+        assert_eq!(sanitize_name(&"x".repeat(40)), "X".repeat(8));
+        assert_eq!(sanitize_name(&format!("{} y", "a".repeat(7))), "A".repeat(7)); // cut leaves trailing _ -> trimmed
         assert_eq!(sanitize_name("..."), "VIDEO");
         assert_eq!(sanitize_name("b-logo_1"), "B-LOGO_1");
     }
@@ -209,8 +210,9 @@ mod tests {
         assert_eq!(unique_name("JOAO", &t(&["JOAO", "JOAO_2"])), "JOAO_3");
         assert_eq!(unique_name("JOAO", &t(&["joao"])), "JOAO_2");
         assert_eq!(unique_name("JOAO", &[]), "JOAO");
-        let long = "A".repeat(30);
-        let u = unique_name(&long, &[long.clone()]);
-        assert_eq!(u, format!("{}_2", "A".repeat(28)));
+        let long = "ABCDEFGH".to_string();
+        assert_eq!(unique_name(&long, &[long.clone()]), "ABCDEF_2");
+        let taken: Vec<String> = std::iter::once(long.clone()).chain((2..10).map(|n| format!("ABCDEF_{n}"))).collect();
+        assert_eq!(unique_name(&long, &taken), "ABCDE_10");
     }
 }

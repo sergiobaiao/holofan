@@ -115,8 +115,10 @@ pub fn parse_upload_reply(buf: &[u8], key: u32) -> UploadReply {
 pub struct Status {
     pub raw: [u8; 16],
     pub model: u8,
-    /// raw[6] == 0 (1 = paused). Observed live, docs/re/live-notes.md.
-    pub playing: bool,
+    /// raw[0]: 0-based list index of the playing video. Observed (docs/re/live-notes.md).
+    pub current: u8,
+    /// raw[7] != 0. Inferred (vendor code; owner's fan has a clock face and raw[7] was always 1).
+    pub is_clock: bool,
     /// raw[5] != 0 (0 = single loop). Observed live.
     pub list_loop: bool,
     /// raw[4]: 0 high, 1 medium (2+ low per vendor code, not observed). Observed live.
@@ -140,7 +142,7 @@ pub fn parse_list(data: &[u8]) -> (Vec<String>, Status) {
         names.push(String::from_utf8_lossy(&data[i + 1..i + 1 + n]).into_owned());
         i += 1 + n;
     }
-    (names, Status { raw, model: raw[1], playing: raw[6] == 0, list_loop: raw[5] != 0, brightness: raw[4] })
+    (names, Status { raw, model: raw[1], current: raw[0], is_clock: raw[7] != 0, list_loop: raw[5] != 0, brightness: raw[4] })
 }
 
 /// Spec §8.1 device model table.
@@ -284,11 +286,14 @@ mod tests {
     // Raw blocks recorded live 2026-12-02 (docs/re/live-notes.md); only the 16 status bytes matter.
     fn st(raw: [u8; 16]) -> Status { parse_list(&raw).1 }
     const BASE: [u8; 16] = [1, 12, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-    #[test] fn status_playing_list_loop_high() {
+    #[test] fn status_list_loop_high_clock() {
         let s = st(BASE);
-        assert!(s.playing && s.list_loop && s.brightness == 0);
+        assert!(s.list_loop && s.brightness == 0 && s.is_clock && s.current == 1);
     }
-    #[test] fn status_paused() { let mut r = BASE; r[6] = 1; assert!(!st(r).playing); }
+    #[test] fn status_current_while_playing_holofan() {
+        let s = st([3, 12, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!((s.current, s.list_loop), (3, false));
+    }
     #[test] fn status_single_loop() { let mut r = BASE; r[5] = 0; assert!(!st(r).list_loop); }
     #[test] fn status_brightness_medium() { let mut r = BASE; r[4] = 1; assert_eq!(st(r).brightness, 1); }
     #[test] fn list_short_no_panic() {

@@ -55,3 +55,12 @@ although the upload itself succeeded).
 `B` with HOLOFAN_'s freshly computed 0-based index (3): HOLOFAN_ stayed in the list, so `B` is NOT delete. Whether it plays
 is unconfirmed (status bytes did not change); needs the owner to say what the fan shows. `A` not yet sent.
 Index base 0 assumed: raw[0] took the value 0 with 4 videos, and the vendor uses raw[0] as a list-control row.
+
+## Corrections after part A (controller + owner)
+- raw[0] = current/playing index, 0-based: OBSERVED `03 0c 00 00 00 00 00 01` while HOLOFAN_ (list index 3) played.
+- raw[6] is NOT a playing flag: session start (fan running) `00 0c 00 01 00 01 01 01`; after restart (running) `01 0c 00 00 00 01 00 01`. Contradicted -> `playing` removed.
+- raw[5] (loop), raw[4] (brightness) still hold across these samples (0 = high everywhere; `03..` sample had single loop, owner-confirmed state not recorded - evidence is the g/h toggles).
+- raw[7] = 1 in every sample; owner's fan has a clock face -> `is_clock = raw[7] != 0` (inferred, not varied).
+- raw[3] toggles with Power (0 in the post-restart samples, 1 at part A start/end): meaning still unconfirmed.
+- Names are 8 chars (FAT 8.3). Vendor: col 4 "Play" -> `B`, col 5 "Delete" -> `A`, never offered for the playing row.
+- OPEN: our `B idx` sends had no visible effect, vendor Play did. Not debugged live.

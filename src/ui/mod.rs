@@ -138,6 +138,7 @@ impl App {
                         self.settings.last_model = Some(status.model);
                         self.settings.save();
                     }
+                    self.list_loop = status.list_loop;
                     self.status = Some(status);
                 }
                 DeviceEvent::WifiRequest { current_password } => {
@@ -325,15 +326,18 @@ impl App {
         let ok = self.link_ok();
         ui.add_enabled_ui(ok, |ui| {
             egui::ScrollArea::vertical().max_height((ui.available_height() - 170.0).max(60.0)).show(ui, |ui| {
+                let cur = self.status.as_ref().map(|s| s.current as usize);
                 for (i, n) in self.names.clone().iter().enumerate() {
+                    let playing = cur == Some(i); // vendor never offers Play/Delete on the playing row
                     ui.horizontal(|ui| {
-                        ui.label(format!("{:02} {n}", i + 1));
+                        ui.label(format!("{:02} {n}{}", i + 1, if playing { "  \u{25B6} Playing" } else { "" }));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // ponytail: A/B meaning (play vs delete, index base) is confirmed live in Task 10.
-                            if ui.button("\u{1F5D1}").on_hover_text("Delete").clicked() {
+                            // A = delete, B = play (vendor strings); 0-based index (status current is 0-based).
+                            let tip = |t| if playing { "Currently playing" } else { t };
+                            if ui.add_enabled(!playing, egui::Button::new("\u{1F5D1}")).on_hover_text(tip("Delete")).on_disabled_hover_text(tip("Delete")).clicked() {
                                 self.confirm_delete = Some((i, n.clone()));
                             }
-                            if ui.button("\u{25B6}").on_hover_text("Play").clicked() {
+                            if ui.add_enabled(!playing, egui::Button::new("\u{25B6}")).on_hover_text(tip("Play")).on_disabled_hover_text(tip("Play")).clicked() {
                                 self.send_cmd(Command::VideoB(i as u8));
                             }
                         });
@@ -352,7 +356,6 @@ impl App {
                     self.send_cmd(Command::Next);
                 }
             });
-            // ponytail: loop mode not readable from status yet (bytes unmapped, Task 10); radio shows the last choice made here.
             ui.horizontal(|ui| {
                 if ui.radio_value(&mut self.list_loop, false, "Single").clicked() {
                     self.send_cmd(Command::SingleLoop);
@@ -552,7 +555,7 @@ impl eframe::App for App {
         egui::Panel::left("fan").default_size(260.0).show(ui, |ui| self.fan_pane(ui));
         if self.show_settings {
             let ok = self.link_ok();
-            egui::Panel::right("settings").default_size(240.0).show(ui, |ui| self.pane.show(ui, &self.device, ok));
+            egui::Panel::right("settings").default_size(240.0).show(ui, |ui| self.pane.show(ui, &self.device, ok, self.status.as_ref().is_some_and(|s| s.is_clock)));
         }
         egui::Panel::bottom("controls").show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));

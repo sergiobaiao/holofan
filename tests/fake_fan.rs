@@ -111,7 +111,7 @@ fn upload(s: &mut TcpStream, st: Arc<Mutex<State>>) {
                 let mut g = st.lock().unwrap();
                 if g.auto {
                     if let Some(stem) = name.strip_suffix(".BIN") {
-                        g.list.push(stem.to_string());
+                        g.list.push(stem.chars().take(8).collect()); // fan keeps 8 chars
                     }
                 }
                 g.uploads.push((name, data));

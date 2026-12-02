@@ -1,4 +1,4 @@
-//! Settings pane (spec §7.1): Picture + Device groups. Clock group is Task 10.
+//! Settings pane (spec §7.1): Picture, Device and (clock fans only) Clock groups.
 use crate::device::Device;
 use crate::proto::Command;
 use eframe::egui::{self, Color32};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 const NOTE_FOR: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsAction { BrightDown, BrightUp, RotateCcw, RotateCw, Power, ClearCache, FormatDisk }
+pub enum SettingsAction { BrightDown, BrightUp, RotateCcw, RotateCw, Power, ClearCache, FormatDisk, ClockOn(bool), NeedleWhite(bool), Dial(u8), ClockTime(u32) }
 
 pub fn settings_command(a: SettingsAction) -> Command {
     match a {
@@ -18,6 +18,10 @@ pub fn settings_command(a: SettingsAction) -> Command {
         SettingsAction::Power => Command::Power,
         SettingsAction::ClearCache => Command::ClearCache,
         SettingsAction::FormatDisk => Command::FormatDisk,
+        SettingsAction::ClockOn(v) => Command::ClockOn(v),
+        SettingsAction::NeedleWhite(v) => Command::NeedleWhite(v),
+        SettingsAction::Dial(d) => Command::Dial(d),
+        SettingsAction::ClockTime(t) => Command::ClockTime(t),
     }
 }
 
@@ -40,6 +44,7 @@ pub struct Pane {
     show_pw: bool,
     wifi_seen: bool,
     note: Option<(String, Instant)>,
+    hms: [u32; 3],
 }
 
 impl Pane {
@@ -65,7 +70,7 @@ impl Pane {
         self.note = Some((msg, Instant::now()));
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, device: &Device, link_ok: bool) {
+    pub fn show(&mut self, ui: &mut egui::Ui, device: &Device, link_ok: bool, is_clock: bool) {
         use SettingsAction::*;
         ui.heading("Settings");
         ui.add_enabled_ui(link_ok && self.confirm.is_none(), |ui| {
@@ -84,6 +89,34 @@ impl Pane {
                     }
                 }
             });
+            if is_clock {
+                ui.separator();
+                ui.label("Clock");
+                ui.horizontal(|ui| {
+                    for (t, a) in [("Clock On", ClockOn(true)), ("Clock Off", ClockOn(false)), ("Needle White", NeedleWhite(true)), ("Needle Black", NeedleWhite(false))] {
+                        if ui.button(t).clicked() {
+                            self.send(device, settings_command(a));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for (t, d) in [("Digital", 0), ("Symbol", 1), ("Constellation", 2), ("Zodiac", 3)] {
+                        if ui.button(t).clicked() {
+                            self.send(device, settings_command(Dial(d)));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Power-on time");
+                    for (v, max) in self.hms.iter_mut().zip([23, 59, 59]) {
+                        ui.add(egui::DragValue::new(v).range(0..=max));
+                    }
+                    if ui.button("Apply").clicked() {
+                        let [h, m, s] = self.hms;
+                        self.send(device, settings_command(ClockTime(h * 3600 + m * 60 + s)));
+                    }
+                });
+            }
             ui.separator();
             ui.label("Device");
             ui.horizontal(|ui| {
@@ -187,5 +220,9 @@ mod tests {
         assert_eq!(m(Power), Command::Power);
         assert_eq!(m(ClearCache), Command::ClearCache);
         assert_eq!(m(FormatDisk), Command::FormatDisk);
+        assert_eq!(m(ClockOn(true)), Command::ClockOn(true));
+        assert_eq!(m(NeedleWhite(false)), Command::NeedleWhite(false));
+        assert_eq!(m(Dial(3)), Command::Dial(3));
+        assert_eq!(m(ClockTime(3 * 3600 + 4 * 60 + 5)), Command::ClockTime(11045));
     }
 }
