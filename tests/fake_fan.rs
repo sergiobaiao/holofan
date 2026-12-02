@@ -1,5 +1,5 @@
-use holofan::device::{Device, DeviceEvent};
-use holofan::proto::{encode_ctl, encode_upload_header, upload_key, Command};
+use holofan::device::{upload_file, Device, DeviceEvent, UploadError};
+use holofan::proto::{encode_ctl, encode_upload_header, upload_key, Command, UploadReply};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,11 +66,19 @@ fn handle(mut s: TcpStream, st: Arc<Mutex<State>>) {
     if !read_until(&mut s, &mut buf, CTL_TAIL) || buf != HELLO { return; }
     let frame = list_frame(&st.lock().unwrap());
     s.write_all(&frame).ok();
+    buf.clear();
+    let mut b = [0u8; 4096];
     loop {
-        buf.clear();
-        if !read_until(&mut s, &mut buf, CTL_TAIL) { return; }
-        // payload = after 12 head + 3 len chars, before tail
-        st.lock().unwrap().commands.push(buf[15..buf.len() - 12].to_vec());
+        // a read may hold several coalesced frames: split on every trailer
+        while let Some(i) = buf.windows(CTL_TAIL.len()).position(|w| w == CTL_TAIL) {
+            let frame: Vec<u8> = buf.drain(..i + CTL_TAIL.len()).collect();
+            // payload = after 12 head + 3 len chars, before tail
+            st.lock().unwrap().commands.push(frame[15..frame.len() - 12].to_vec());
+        }
+        match s.read(&mut b) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&b[..n]),
+        }
     }
 }
 
@@ -265,4 +273,90 @@ fn fake_close_midstream_really_closes() {
         }
     }
     assert!(failed, "write never errored: fake did not close");
+}
+
+#[test]
+fn device_back_to_back_commands_recorded_separately() {
+    let fan = FakeFan::start(&["A"], 12);
+    let (tx, rx) = mpsc::channel();
+    let d = Device::start(fan.addr(), tx);
+    wait_for(&rx, 2, |e| matches!(e, DeviceEvent::List { .. }));
+    d.send(Command::Next).unwrap();
+    d.send(Command::Next).unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    while fan.received_commands().len() < 2 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fan.received_commands(), vec![b"c".to_vec(), b"c".to_vec()]);
+}
+
+fn up(fan: &FakeFan, data: &[u8]) -> Result<(), UploadError> {
+    let p = std::env::temp_dir().join(format!("holofan_up_{}_{}.bin", std::process::id(), data.len()));
+    std::fs::write(&p, data).unwrap();
+    let r = upload_file(fan.addr(), "TEST.BIN", &p, &|_, _| {}, &AtomicBool::new(false));
+    std::fs::remove_file(&p).ok();
+    r
+}
+
+#[test]
+fn upload_ok_roundtrip() {
+    let fan = FakeFan::start(&[], 12);
+    let data: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+    let p = std::env::temp_dir().join(format!("holofan_rt_{}.bin", std::process::id()));
+    std::fs::write(&p, &data).unwrap();
+    let calls = Mutex::new(Vec::new());
+    upload_file(fan.addr(), "TEST.BIN", &p, &|s, t| calls.lock().unwrap().push((s, t)), &AtomicBool::new(false)).unwrap();
+    std::fs::remove_file(&p).ok();
+    let end = Instant::now() + Duration::from_secs(3);
+    while fan.uploaded_files().is_empty() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let up = fan.uploaded_files();
+    assert_eq!(up.len(), 1);
+    assert_eq!(up[0].0, "TEST.BIN");
+    assert!(up[0].1 == data, "file bytes differ");
+    assert_eq!(*calls.lock().unwrap(), vec![(0, 600_000), (245_760, 600_000), (491_520, 600_000), (600_000, 600_000)]);
+}
+
+#[test]
+fn upload_reports_busy() {
+    let fan = FakeFan::start(&[], 12);
+    fan.upload_reply(UploadMode::Busy);
+    assert!(matches!(up(&fan, b"x"), Err(UploadError::Reply(UploadReply::Busy))));
+}
+
+#[test]
+fn upload_reports_sd_error() {
+    let fan = FakeFan::start(&[], 12);
+    fan.upload_reply(UploadMode::SdError);
+    assert!(matches!(up(&fan, b"x"), Err(UploadError::Reply(UploadReply::SdError))));
+}
+
+#[test]
+fn upload_rejects_bad_key() {
+    let fan = FakeFan::start(&[], 12);
+    fan.upload_reply(UploadMode::BadKey);
+    assert!(matches!(up(&fan, b"x"), Err(UploadError::Reply(UploadReply::IllegalDevice))));
+}
+
+#[test]
+fn upload_aborts_when_server_closes_midstream() {
+    let fan = FakeFan::start(&[], 12);
+    fan.upload_reply(UploadMode::CloseMidstream);
+    assert!(matches!(up(&fan, &vec![7u8; 8 << 20]), Err(UploadError::Network)));
+}
+
+#[test]
+fn upload_connect_fail_and_cancel() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = l.local_addr().unwrap();
+    drop(l);
+    let no = AtomicBool::new(false);
+    let p = std::env::temp_dir().join("holofan_nofile.bin");
+    std::fs::write(&p, b"x").unwrap();
+    assert!(matches!(upload_file(a, "T", &p, &|_, _| {}, &no), Err(UploadError::Connect)));
+    let fan = FakeFan::start(&[], 12);
+    let yes = AtomicBool::new(true);
+    assert!(matches!(upload_file(fan.addr(), "T", &p, &|_, _| {}, &yes), Err(UploadError::Cancelled)));
+    std::fs::remove_file(&p).ok();
 }

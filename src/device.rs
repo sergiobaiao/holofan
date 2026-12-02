@@ -1,5 +1,8 @@
-use crate::proto::{decode_ctl, encode_ctl, parse_list, Command, CtlMsg, Status};
+use crate::proto::{decode_ctl, encode_ctl, encode_upload_header, parse_list, parse_upload_reply, upload_key, Command, CtlMsg, Status, UploadReply};
+use std::fmt;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -10,6 +13,8 @@ use std::time::Duration;
 const HELLO: &[u8] = b"C0EEB7C9BAA3C0EEBDF9E5B7";
 const HEAD: &[u8] = b"C0EEB7C9BAA3";
 const TAIL: &[u8] = b"C0EEBDF9E5B7";
+const UP_START: &[u8] = b"B2DDDDEDC0EEBDF9E5B7";
+const CHUNK: usize = 0x3C000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceEvent {
@@ -69,6 +74,7 @@ fn sleep_unless(stop: &AtomicBool, ms: u64) {
 }
 
 fn session(mut s: TcpStream, sock: &Mutex<Option<TcpStream>>, stop: &AtomicBool, ev: &Sender<DeviceEvent>) -> Option<()> {
+    s.set_nodelay(true).ok()?;
     s.write_all(HELLO).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
     *sock.lock().unwrap() = Some(s.try_clone().ok()?);
@@ -129,6 +135,59 @@ impl Drop for Device {
         if let Some(s) = self.sock.lock().unwrap().as_ref() { s.shutdown(Shutdown::Both).ok(); }
         if let Some(t) = self.thread.take() { t.join().ok(); }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadError { Connect, Reply(UploadReply), Network, Cancelled }
+
+impl fmt::Display for UploadError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            UploadError::Connect => "Failed to connect to the device network!",
+            UploadError::Reply(UploadReply::SdError) => "SD card error!",
+            UploadError::Reply(UploadReply::Busy) => "Other device is uploading, please try again later!",
+            UploadError::Reply(UploadReply::Refused) => "All rights reserved!",
+            UploadError::Reply(UploadReply::IllegalDevice) => "Illegal device!",
+            // ponytail: Ok/Other(_) never produced by upload_file as Reply; share the generic text
+            UploadError::Reply(_) | UploadError::Network | UploadError::Cancelled => "Network disconnected, failed to upload the file!",
+        })
+    }
+}
+
+impl std::error::Error for UploadError {}
+
+/// Upload `path` as `name` on a fresh connection. `cancel` is honoured only before data starts.
+pub fn upload_file(addr: SocketAddr, name: &str, path: &Path, progress: &dyn Fn(u64, u64), cancel: &AtomicBool) -> Result<(), UploadError> {
+    if cancel.load(Ordering::Relaxed) { return Err(UploadError::Cancelled); }
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|_| UploadError::Connect)?;
+    let net = |_| UploadError::Network;
+    s.set_nodelay(true).map_err(net)?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).map_err(net)?;
+    s.set_write_timeout(Some(Duration::from_secs(10))).map_err(net)?;
+    let mut f = File::open(path).map_err(net)?;
+    let total = f.metadata().map_err(net)?.len();
+    let header = encode_upload_header(name.as_bytes());
+    s.write_all(UP_START).map_err(net)?;
+    s.write_all(&header).map_err(net)?;
+    let mut reply = [0u8; 28];
+    s.read_exact(&mut reply).map_err(net)?; // EOF/timeout before 28 bytes -> Network
+    match parse_upload_reply(&reply, upload_key(&header)) {
+        UploadReply::Ok => {}
+        r => return Err(UploadError::Reply(r)),
+    }
+    if cancel.load(Ordering::Relaxed) { return Err(UploadError::Cancelled); }
+    progress(0, total);
+    let (mut buf, mut sent) = (vec![0u8; CHUNK], 0u64);
+    while sent < total {
+        let n = f.read(&mut buf).map_err(net)?;
+        if n == 0 { return Err(UploadError::Network); } // file shrank
+        s.write_all(&buf[..n]).map_err(net)?;
+        sent += n as u64;
+        progress(sent, total);
+    }
+    s.write_all(UP_START).map_err(net)?;
+    s.shutdown(Shutdown::Write).ok();
+    Ok(())
 }
 
 #[cfg(test)]
