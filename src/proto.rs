@@ -137,6 +137,17 @@ pub fn parse_list(data: &[u8]) -> (Vec<String>, Status) {
     (names, Status { raw, model: raw[1] })
 }
 
+/// Spec §8.1 device model table.
+pub fn model_name(m: u8) -> &'static str {
+    const T: [&str; 21] = [
+        "45cm-F4(17.7 inch)", "65cm-F4(25.6 inch)", "85cm-F4(33.5 inch)", "85cm-F6(33.5 inch)", "115cm-F6(45.3 inch)",
+        "56cm-F4(22 inch)", "18cm-F2(7.1 inch)", "52cm-F4(20.5 inch)", "30cm-F2(11.8 inch)", "100cm-F6(39.4 inch)",
+        "80cm-F4(31.5 inch)", "14cm-ND(5.6 inch)", "42cm-F2(16.5 inch)", "32cm-F2(12.6 inch)", "70cm-F6(27.1 inch)",
+        "28cm-F2(11.0 inch)", "14cm-SD(5.6 inch)", "65cm-HD(25.6 inch)", "10cm-SD(4.0 inch)", "10cm-ND(4.0 inch)", "60cm-F6(23.6 inch)",
+    ];
+    T.get(m as usize).copied().unwrap_or("3D Circle")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Prev,
@@ -268,6 +279,12 @@ mod tests {
         let (n, st) = parse_list(b"\x05ab");
         assert!(n.is_empty()); assert_eq!(st.raw, [0u8; 16]);
         let _ = parse_list(b"");
+    }
+    #[test] fn model_names() {
+        assert_eq!(model_name(12), "42cm-F2(16.5 inch)");
+        assert_eq!(model_name(0), "45cm-F4(17.7 inch)");
+        assert_eq!(model_name(20), "60cm-F6(23.6 inch)");
+        assert_eq!(model_name(21), "3D Circle");
     }
     #[test] fn command_payloads() {
         assert_eq!(Command::Next.payload(), b"c"); assert_eq!(Command::PlaySeconds(40).payload(), b"C\x1e");
