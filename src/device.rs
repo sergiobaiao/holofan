@@ -28,6 +28,7 @@ pub struct Device {
     addr: SocketAddr,
     sock: Arc<Mutex<Option<TcpStream>>>,
     stop: Arc<AtomicBool>,
+    refresh: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -106,7 +107,8 @@ impl Device {
     pub fn start(addr: SocketAddr, events: Sender<DeviceEvent>) -> Device {
         let sock = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let (sock2, stop2) = (sock.clone(), stop.clone());
+        let refresh = Arc::new(AtomicBool::new(false));
+        let (sock2, stop2, refresh2) = (sock.clone(), stop.clone(), refresh.clone());
         let thread = thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
                 if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
@@ -114,16 +116,26 @@ impl Device {
                     let up = sock2.lock().unwrap().take().is_some();
                     if up && !stop2.load(Ordering::Relaxed) && events.send(DeviceEvent::Disconnected).is_err() { return; }
                 }
-                sleep_unless(&stop2, 2000);
+                if !refresh2.swap(false, Ordering::Relaxed) { sleep_unless(&stop2, 2000); }
             }
         });
-        Device { addr, sock, stop, thread: Some(thread) }
+        Device { addr, sock, stop, refresh, thread: Some(thread) }
     }
 
     pub fn send(&self, cmd: Command) -> Result<(), String> {
         let mut g = self.sock.lock().unwrap();
         let s = g.as_mut().ok_or("Not connected")?;
         s.write_all(&encode_ctl(&cmd.payload())).map_err(|e| e.to_string())
+    }
+
+    /// The fan sends its list only after the hello: drop the control socket and reconnect at once.
+    /// Emits `Disconnected` then `Connected` + a fresh `List`.
+    pub fn refresh(&self) {
+        let g = self.sock.lock().unwrap();
+        if let Some(s) = g.as_ref() {
+            self.refresh.store(true, Ordering::Relaxed);
+            s.shutdown(Shutdown::Both).ok();
+        }
     }
 
     pub fn addr(&self) -> SocketAddr { self.addr }

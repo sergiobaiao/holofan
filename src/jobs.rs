@@ -37,9 +37,10 @@ pub fn sanitize_name(stem: &str) -> String {
     if s.is_empty() { "VIDEO".into() } else { s.into() }
 }
 
-/// `base`, else `base_2`, `base_3`... (base shortened so the result stays <= 30 chars).
+/// `base` (case-insensitive collision), else `base_2`, `base_3`... (base shortened so the result stays <= 30 chars).
 pub fn unique_name(base: &str, taken: &[String]) -> String {
-    if !taken.iter().any(|t| t == base) {
+    // FAT SD card: names collide case-insensitively.
+    if !taken.iter().any(|t| t.eq_ignore_ascii_case(base)) {
         return base.to_string();
     }
     (2..)
@@ -48,7 +49,7 @@ pub fn unique_name(base: &str, taken: &[String]) -> String {
             let keep: String = base.chars().take(MAX_NAME - suf.len()).collect();
             keep + &suf
         })
-        .find(|c| !taken.contains(c))
+        .find(|c| !taken.iter().any(|t| t.eq_ignore_ascii_case(c)))
         .unwrap()
 }
 
@@ -74,6 +75,7 @@ pub enum JobState {
     Cancelled,
 }
 
+pub type Refresh = Arc<dyn Fn() + Send + Sync>;
 type Flags = Arc<Mutex<Vec<(u64, Arc<AtomicBool>)>>>;
 
 pub struct Queue {
@@ -83,14 +85,15 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn start(addr: SocketAddr, fan_list: Arc<Mutex<Vec<String>>>, events: Sender<(u64, JobState)>) -> Queue {
-        Self::start_with_timeout(addr, fan_list, events, CONFIRM_TIMEOUT)
+    pub fn start(addr: SocketAddr, fan_list: Arc<Mutex<Vec<String>>>, events: Sender<(u64, JobState)>, refresh: Refresh) -> Queue {
+        Self::start_with_timeout(addr, fan_list, events, refresh, CONFIRM_TIMEOUT)
     }
 
     pub fn start_with_timeout(
         addr: SocketAddr,
         fan_list: Arc<Mutex<Vec<String>>>,
         events: Sender<(u64, JobState)>,
+        refresh: Refresh,
         confirm_timeout: Duration,
     ) -> Queue {
         let (tx, rx) = mpsc::channel::<(Job, Arc<AtomicBool>)>();
@@ -98,7 +101,7 @@ impl Queue {
         let (flags2, ev) = (flags.clone(), events.clone());
         thread::spawn(move || {
             for (job, cancel) in rx {
-                let end = run(&job, &cancel, addr, &fan_list, &ev, confirm_timeout);
+                let end = run(&job, &cancel, addr, &fan_list, &ev, &refresh, confirm_timeout);
                 ev.send((job.id, end)).ok();
                 flags2.lock().unwrap().retain(|(id, _)| *id != job.id);
             }
@@ -110,7 +113,9 @@ impl Queue {
         let flag = Arc::new(AtomicBool::new(false));
         self.flags.lock().unwrap().push((job.id, flag.clone()));
         self.events.send((job.id, JobState::Queued)).ok();
-        self.tx.send((job, flag)).ok();
+        if let Err(e) = self.tx.send((job, flag)) {
+            self.events.send((e.0 .0.id, JobState::Failed("internal error".into()))).ok();
+        }
     }
 
     /// Queued/converting: cancels. Uploading: only honoured before the BIN data starts.
@@ -122,19 +127,21 @@ impl Queue {
 }
 
 /// Runs one job; returns the final state. Temp dir is always removed.
-fn run(job: &Job, cancel: &AtomicBool, addr: SocketAddr, list: &Mutex<Vec<String>>, ev: &Sender<(u64, JobState)>, timeout: Duration) -> JobState {
+fn run(job: &Job, cancel: &AtomicBool, addr: SocketAddr, list: &Mutex<Vec<String>>, ev: &Sender<(u64, JobState)>, refresh: &Refresh, timeout: Duration) -> JobState {
     let dir = std::env::temp_dir().join("holofan").join(job.id.to_string());
-    let r = run_in(job, cancel, addr, list, ev, timeout, &dir);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_in(job, cancel, addr, list, ev, refresh, timeout, &dir)))
+        .unwrap_or_else(|_| JobState::Failed("internal error".into()));
     let _ = std::fs::remove_dir_all(&dir);
     r
 }
 
-fn run_in(job: &Job, cancel: &AtomicBool, addr: SocketAddr, list: &Mutex<Vec<String>>, ev: &Sender<(u64, JobState)>, timeout: Duration, dir: &std::path::Path) -> JobState {
+fn run_in(job: &Job, cancel: &AtomicBool, addr: SocketAddr, list: &Mutex<Vec<String>>, ev: &Sender<(u64, JobState)>, refresh: &Refresh, timeout: Duration, dir: &std::path::Path) -> JobState {
     let id = job.id;
     let emit = |s| ev.send((id, s)).ok();
     if cancel.load(Ordering::Relaxed) {
         return JobState::Cancelled;
     }
+    let _ = std::fs::remove_dir_all(dir); // stale leftovers from a crashed run
     if let Err(e) = std::fs::create_dir_all(dir) {
         return JobState::Failed(format!("{}: {e}", dir.display()));
     }
@@ -165,12 +172,19 @@ fn run_in(job: &Job, cancel: &AtomicBool, addr: SocketAddr, list: &Mutex<Vec<Str
     }
     emit(JobState::Confirming);
     let end = Instant::now() + timeout;
+    // The fan sends its list only after a (re)connect hello, so ask for a fresh one every 2 s.
+    refresh();
+    let mut next = Instant::now() + Duration::from_secs(2);
     loop {
         if list.lock().unwrap().iter().any(|n| *n == name) {
             return JobState::Done;
         }
         if Instant::now() >= end {
             return JobState::Failed("Upload not confirmed by the fan".into());
+        }
+        if Instant::now() >= next {
+            refresh();
+            next += Duration::from_secs(2);
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -193,7 +207,7 @@ mod tests {
     fn unique_name_appends() {
         let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(unique_name("JOAO", &t(&["JOAO", "JOAO_2"])), "JOAO_3");
-        assert_eq!(unique_name("JOAO", &t(&["joao"])), "JOAO");
+        assert_eq!(unique_name("JOAO", &t(&["joao"])), "JOAO_2");
         assert_eq!(unique_name("JOAO", &[]), "JOAO");
         let long = "A".repeat(30);
         let u = unique_name(&long, &[long.clone()]);

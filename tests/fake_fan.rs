@@ -26,7 +26,6 @@ struct State {
     mode: UploadMode,
     conns: Vec<TcpStream>,
     auto: bool,
-    ctl: Vec<TcpStream>,
 }
 
 pub struct FakeFan {
@@ -70,7 +69,6 @@ fn handle(mut s: TcpStream, st: Arc<Mutex<State>>) {
     if !read_until(&mut s, &mut buf, CTL_TAIL) || buf != HELLO { return; }
     let frame = list_frame(&st.lock().unwrap());
     s.write_all(&frame).ok();
-    if let Ok(c) = s.try_clone() { st.lock().unwrap().ctl.push(c); }
     buf.clear();
     let mut b = [0u8; 4096];
     loop {
@@ -114,8 +112,6 @@ fn upload(s: &mut TcpStream, st: Arc<Mutex<State>>) {
                 if g.auto {
                     if let Some(stem) = name.strip_suffix(".BIN") {
                         g.list.push(stem.to_string());
-                        let frame = list_frame(&g);
-                        for c in g.ctl.iter_mut() { c.write_all(&frame).ok(); }
                     }
                 }
                 g.uploads.push((name, data));
@@ -150,7 +146,6 @@ impl FakeFan {
             mode: UploadMode::Ok,
             conns: vec![],
             auto: false,
-            ctl: vec![],
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (st2, stop2) = (st.clone(), stop.clone());
@@ -175,7 +170,7 @@ impl FakeFan {
     pub fn drop_connections(&self) {
         for c in self.st.lock().unwrap().conns.drain(..) { c.shutdown(Shutdown::Both).ok(); }
     }
-    /// Uploaded `X.BIN` adds `X` to the list and pushes a fresh list frame to control clients.
+    /// Uploaded `X.BIN` adds `X` to the list sent on the next hello (the real fan never pushes updates).
     pub fn auto_list(&self, on: bool) { self.st.lock().unwrap().auto = on; }
     pub fn upload_reply(&self, m: UploadMode) { self.st.lock().unwrap().mode = m; }
     pub fn connection_count(&self) -> usize { self.st.lock().unwrap().conns.len() }
@@ -212,6 +207,20 @@ fn device_receives_list() {
             assert_eq!(names, ["A", "B"]);
             assert_eq!(status.model, 12);
         }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn device_refresh_resends_list() {
+    let fan = FakeFan::start(&["A"], 12);
+    let (tx, rx) = mpsc::channel();
+    let d = Device::start(fan.addr(), tx);
+    wait_for(&rx, 2, |e| matches!(e, DeviceEvent::List { .. }));
+    fan.set_list(&["A", "B"]);
+    d.refresh();
+    match wait_for(&rx, 3, |e| matches!(e, DeviceEvent::List { names, .. } if names.len() == 2)) {
+        DeviceEvent::List { names, .. } => assert_eq!(names, ["A", "B"]),
         _ => unreachable!(),
     }
 }
@@ -406,9 +415,9 @@ fn job(id: u64, name: &str) -> Job {
 }
 
 /// Real Device -> shared list, as the UI does.
-fn queue_on(fan: &FakeFan, timeout: Duration) -> (Device, Arc<Mutex<Vec<String>>>, Queue, mpsc::Receiver<(u64, JobState)>) {
+fn queue_on(fan: &FakeFan, timeout: Duration) -> (Arc<Device>, Arc<Mutex<Vec<String>>>, Queue, mpsc::Receiver<(u64, JobState)>) {
     let (dtx, drx) = mpsc::channel();
-    let dev = Device::start(fan.addr(), dtx);
+    let dev = Arc::new(Device::start(fan.addr(), dtx));
     let list = Arc::new(Mutex::new(Vec::new()));
     let l2 = list.clone();
     thread::spawn(move || {
@@ -417,7 +426,8 @@ fn queue_on(fan: &FakeFan, timeout: Duration) -> (Device, Arc<Mutex<Vec<String>>
         }
     });
     let (tx, rx) = mpsc::channel();
-    let q = Queue::start_with_timeout(fan.addr(), list.clone(), tx, timeout);
+    let d2 = dev.clone();
+    let q = Queue::start_with_timeout(fan.addr(), list.clone(), tx, Arc::new(move || d2.refresh()), timeout);
     (dev, list, q, rx)
 }
 
